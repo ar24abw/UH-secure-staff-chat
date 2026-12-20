@@ -14,28 +14,61 @@ from functools import wraps
 # Import datetime for timestamps
 from datetime import datetime, timedelta
 
+# Import os and secrets for reading configuration and creating CSRF tokens
+import os
+import secrets
+
 
 # Create the Flask application
 app = Flask(__name__)
 
-# Secret key is used by Flask to protect sessions
-# Change this later to a stronger random value for better security
-app.secret_key = "change_this_to_a_long_random_secret_key"
+# -------------------------------------------------------------------
+# Configuration from environment variables
+# -------------------------------------------------------------------
+# Secrets are never stored in the source code. They are read from
+# environment variables (see .env.example and generate_keys.py).
+
+
+def require_env(name):
+    # Stop the app with a clear message if a required secret is missing
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(
+            f"Missing environment variable {name}. "
+            "Run 'python generate_keys.py' and set the values it prints."
+        )
+    return value
+
+
+# Secret key is used by Flask to sign session cookies
+app.secret_key = require_env("FLASK_SECRET_KEY")
+
+# Harden the session cookie: not readable by JavaScript, not sent on
+# cross-site requests, and only sent over HTTPS when enabled
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "0") == "1",
+)
 
 # Automatically log out inactive users after 5 minutes
 app.permanent_session_lifetime = timedelta(minutes=5)
 
 # Name of the SQLite database file
-DATABASE = "secure_chat.db"
+DATABASE = os.environ.get("DATABASE_PATH", "secure_chat.db")
+
+# Minimum password length for new accounts
+MIN_PASSWORD_LENGTH = 8
 
 # -------------------------------------------------------------------
 # Message encryption setup
 # -------------------------------------------------------------------
 # This key is used to encrypt and decrypt staff messages.
 # It helps protect message confidentiality in case someone accesses
-# the database file directly.
+# the database file directly. It is kept outside the code and the
+# database, so a stolen database file alone cannot be decrypted.
 
-ENCRYPTION_KEY = b"R38ZpzqvRxnOu0eR90j_30c_O2xL3QVfrKVcPFaaKD0="
+ENCRYPTION_KEY = require_env("MESSAGE_ENCRYPTION_KEY").encode("utf-8")
 
 # Create a Fernet cipher object using the fixed encryption key
 cipher = Fernet(ENCRYPTION_KEY)
@@ -171,6 +204,34 @@ def login_required(route_function):
     return wrapped_function
 
 
+# -------------------------------------------------------------------
+# CSRF protection
+# -------------------------------------------------------------------
+# Every form carries a random token stored in the user's session.
+# A POST request without the matching token is rejected, which stops
+# other websites from submitting forms on a logged-in user's behalf.
+
+
+def get_csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+
+# Make csrf_token() available inside every template
+app.jinja_env.globals["csrf_token"] = get_csrf_token
+
+
+@app.before_request
+def check_csrf_token():
+    if request.method == "POST":
+        sent_token = request.form.get("csrf_token", "")
+        expected_token = session.get("csrf_token", "")
+        if not expected_token or not secrets.compare_digest(sent_token, expected_token):
+            flash("Your form expired. Please try again.")
+            return redirect(request.path)
+
+
 # Automatically refresh session timeout on each request
 @app.before_request
 def make_session_permanent():
@@ -204,6 +265,11 @@ def register():
         # Make sure both password fields match
         if password != confirm_password:
             flash("Passwords do not match.")
+            return redirect(url_for("register"))
+
+        # Enforce a minimum password length
+        if len(password) < MIN_PASSWORD_LENGTH:
+            flash(f"Password must be at least {MIN_PASSWORD_LENGTH} characters long.")
             return redirect(url_for("register"))
 
         # Hash the password before storing it
@@ -313,6 +379,9 @@ def login():
                 conn.commit()
                 conn.close()
 
+                # Clear any old session data to prevent session fixation
+                session.clear()
+
                 # Save basic user info into session
                 session["user_id"] = user["id"]
                 session["username"] = user["username"]
@@ -409,7 +478,18 @@ def dashboard():
 
         # Prevent empty messages
         if not message_text:
+            conn.close()
             flash("Message cannot be empty.")
+            return redirect(url_for("dashboard"))
+
+        # Make sure the recipient is a real user and not the sender
+        receiver = conn.execute(
+            "SELECT id FROM users WHERE id = ? AND id != ?",
+            (receiver_id, session["user_id"]),
+        ).fetchone()
+        if receiver is None:
+            conn.close()
+            flash("Please choose a valid recipient.")
             return redirect(url_for("dashboard"))
 
         # Encrypt the message before storing it in the database
@@ -502,14 +582,17 @@ def dashboard():
             }
         )
 
-    # Get latest audit logs for display
+    # Get the current user's own latest audit logs for display
+    # (users must not see other staff members' activity)
     logs = conn.execute(
         """
         SELECT created_at, action, details
         FROM audit_logs
+        WHERE user_id = ?
         ORDER BY created_at DESC
         LIMIT 10
-        """
+        """,
+        (session["user_id"],),
     ).fetchall()
 
     # Close connection
@@ -531,4 +614,5 @@ init_db()
 
 # Run the Flask app
 if __name__ == "__main__":
-    app.run(debug=True)
+    # Debug mode is off unless explicitly enabled for local development
+    app.run(debug=os.environ.get("FLASK_DEBUG", "0") == "1")

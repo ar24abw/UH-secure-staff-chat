@@ -1,0 +1,12 @@
+# Local database (contains user accounts and messages)
+*.db
+*.sqlite3
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/

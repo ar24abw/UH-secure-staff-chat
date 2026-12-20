@@ -10,6 +10,7 @@
   <h3 style="margin-bottom: 18px">Send a Message</h3>
 
   <form method="POST" class="form-container">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
     <label for="receiver_id">Select Recipient</label>
     <select name="receiver_id" id="receiver_id" required>
       {% for user in users %}
